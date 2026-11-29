@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import L from 'leaflet';
 import { motion, AnimatePresence } from 'motion/react';
-import { Crosshair, Flag, Hexagon, Trash2, Copy, Check, Maximize2, Timer } from 'lucide-react';
+import { Crosshair, Flag, Hexagon, Trash2, Copy, Check, Maximize2, Timer, Send, X } from 'lucide-react';
 import { TextScramble } from '../components/motion-primitives/TextScramble';
 import { BorderTrail } from '../components/motion-primitives/BorderTrail';
 import { SlidingNumber } from '../components/motion-primitives/SlidingNumber';
@@ -79,6 +79,7 @@ export default function HostDashboard() {
     remaining_seconds: 300,
     hint_text: '',
   });
+  const [hintInput, setHintInput] = useState('');
   const [mapMode, setMapMode] = useState(null);
   const [draftFence, setDraftFence] = useState([]);
   const [selectedPlayer, setSelectedPlayer] = useState(null);
@@ -164,7 +165,6 @@ export default function HostDashboard() {
     };
   }, []);
 
-  // Local countdown tick between server state snapshots
   useEffect(() => {
     if (gameState.light_state !== 'GREEN' && gameState.light_state !== 'RED') return;
     const interval = setInterval(() => {
@@ -306,7 +306,21 @@ export default function HostDashboard() {
   }, [gameState, mapMode]);
 
   const selectDuration = (minutes) => {
-    socketRef.current?.emit('set_duration', { duration_minutes: minutes });
+    const clamped = Math.max(3, Math.min(10, Number(minutes) || 5));
+    socketRef.current?.emit('set_duration', { duration_minutes: clamped });
+  };
+
+  const handleSendHint = (e) => {
+    e.preventDefault();
+    const text = hintInput.trim();
+    if (!text) return;
+    socketRef.current?.emit('send_hint', { hint: text });
+    setHintInput('');
+  };
+
+  const handleClearHint = () => {
+    setHintInput('');
+    socketRef.current?.emit('send_hint', { hint: '' });
   };
 
   const toggleGeofence = () => {
@@ -348,7 +362,10 @@ export default function HostDashboard() {
     setTimeout(() => setCopied(false), 1500);
   };
 
-  const selectedMinutes = (gameState.duration_seconds ?? 300) >= 600 ? 10 : 5;
+  const selectedMinutes = Math.max(
+    3,
+    Math.min(10, Math.round((gameState.duration_seconds ?? 300) / 60))
+  );
   const remainingSec = gameState.remaining_seconds ?? 300;
   const aliveCount = gameState.players.filter((p) => p.status === 'ACTIVE').length;
   const outCount = gameState.players.filter((p) => p.status === 'ELIMINATED').length;
@@ -398,7 +415,7 @@ export default function HostDashboard() {
             <span className="flex items-center gap-1.5 text-zinc-400">
               <Timer className="h-3.5 w-3.5 text-amber-300" /> COUNTDOWN
             </span>
-            <span className={remainingSec <= 90 ? 'font-bold text-amber-300' : 'font-bold text-white'}>
+            <span className={remainingSec <= 60 ? 'font-bold text-amber-300' : 'font-bold text-white'}>
               {formatClock(remainingSec)}
             </span>
           </div>
@@ -419,31 +436,41 @@ export default function HostDashboard() {
         </div>
 
         <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
-          <div className="mb-2 text-[11px] uppercase tracking-widest text-zinc-400">
-            1. Spatial &amp; Round Timer
+          <div className="mb-2 flex items-center justify-between text-[11px] uppercase tracking-widest text-zinc-400">
+            <span>1. Round Timer (3–10m)</span>
+            <span className="font-['JetBrains_Mono'] font-bold text-amber-300">
+              {selectedMinutes} MIN
+            </span>
           </div>
-          <div className="mb-2 grid grid-cols-2 gap-2">
+
+          <div className="mb-2.5 flex items-center gap-2 rounded-lg border border-zinc-800 bg-zinc-900 px-2.5 py-2">
             <button
-              onClick={() => selectDuration(5)}
-              className={`rounded-lg border py-1.5 font-['JetBrains_Mono'] text-xs font-bold ${
-                selectedMinutes === 5
-                  ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                  : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-amber-400'
-              }`}
+              type="button"
+              disabled={selectedMinutes <= 3}
+              onClick={() => selectDuration(selectedMinutes - 1)}
+              className="flex h-6 w-6 items-center justify-center rounded border border-zinc-700 bg-zinc-950 font-['JetBrains_Mono'] text-xs font-bold text-zinc-200 hover:border-amber-400 disabled:opacity-40"
             >
-              5 MIN ROUND
+              -
             </button>
+            <input
+              type="range"
+              min={3}
+              max={10}
+              step={1}
+              value={selectedMinutes}
+              onChange={(e) => selectDuration(Number(e.target.value))}
+              className="flex-1 accent-amber-400"
+            />
             <button
-              onClick={() => selectDuration(10)}
-              className={`rounded-lg border py-1.5 font-['JetBrains_Mono'] text-xs font-bold ${
-                selectedMinutes === 10
-                  ? 'border-amber-400 bg-amber-500/20 text-amber-300'
-                  : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-amber-400'
-              }`}
+              type="button"
+              disabled={selectedMinutes >= 10}
+              onClick={() => selectDuration(selectedMinutes + 1)}
+              className="flex h-6 w-6 items-center justify-center rounded border border-zinc-700 bg-zinc-950 font-['JetBrains_Mono'] text-xs font-bold text-zinc-200 hover:border-amber-400 disabled:opacity-40"
             >
-              10 MIN ROUND
+              +
             </button>
           </div>
+
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={centerOnHostGPS}
@@ -520,11 +547,41 @@ export default function HostDashboard() {
           </button>
         </div>
 
-        {gameState.hint_text && (
-          <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-3 font-['JetBrains_Mono'] text-[11px] text-amber-200">
-            {gameState.hint_text}
+        <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
+          <div className="mb-2 flex items-center justify-between text-[11px] uppercase tracking-widest text-zinc-400">
+            <span>3. Host Hint To Players</span>
+            {gameState.hint_text && (
+              <button
+                type="button"
+                onClick={handleClearHint}
+                className="flex items-center gap-0.5 font-['JetBrains_Mono'] text-[10px] text-rose-400 hover:text-rose-300"
+              >
+                <X className="h-3 w-3" /> CLEAR
+              </button>
+            )}
           </div>
-        )}
+          <form onSubmit={handleSendHint} className="flex gap-1.5">
+            <input
+              type="text"
+              maxLength={180}
+              value={hintInput}
+              onChange={(e) => setHintInput(e.target.value)}
+              placeholder="Type a clear hint for players..."
+              className="flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-2.5 py-2 text-xs text-white focus:border-amber-400 focus:outline-none"
+            />
+            <button
+              type="submit"
+              className="flex items-center gap-1 rounded-lg bg-amber-400 px-3 py-2 font-['JetBrains_Mono'] text-xs font-bold text-zinc-950 hover:bg-amber-300"
+            >
+              <Send className="h-3.5 w-3.5" /> SEND
+            </button>
+          </form>
+          {gameState.hint_text && (
+            <div className="mt-2 rounded-lg border border-amber-400/40 bg-amber-500/10 px-2.5 py-1.5 font-['JetBrains_Mono'] text-[11px] text-amber-200">
+              LIVE HINT: {gameState.hint_text}
+            </div>
+          )}
+        </div>
 
         <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
           <div className="mb-2 flex items-center justify-between text-xs font-bold">

@@ -140,9 +140,11 @@ class GameSession:
         self.players: dict[str, PlayerState] = {}
         self.logs: list[str] = []
         self._next_number = 1
-        self.duration_seconds: int = duration_minutes * 60
-        self.remaining_seconds: int = duration_minutes * 60
+        clamped = max(3, min(10, int(duration_minutes)))
+        self.duration_seconds: int = clamped * 60
+        self.remaining_seconds: int = clamped * 60
         self._match_started_at: Optional[float] = None
+        self.custom_hint: str = ""
 
     @staticmethod
     def generate_room_code() -> str:
@@ -154,11 +156,19 @@ class GameSession:
         self.logs = self.logs[:40]
 
     def set_duration(self, minutes: int):
-        minutes = 10 if int(minutes) == 10 else 5
-        self.duration_seconds = minutes * 60
+        clamped = max(3, min(10, int(minutes)))
+        self.duration_seconds = clamped * 60
         self.remaining_seconds = self.duration_seconds
         self._match_started_at = None
-        self.log(f"Match timer set to {minutes} minutes.")
+        self.log(f"Match timer set to {clamped} minutes.")
+
+    def set_hint(self, hint_text: str):
+        cleaned = (hint_text or "").strip()[:180]
+        self.custom_hint = cleaned
+        if cleaned:
+            self.log(f"Host sent hint to players: {cleaned}")
+        else:
+            self.log("Host cleared active hint.")
 
     def sync_timer(self):
         if self.light_state in ("GREEN", "RED"):
@@ -169,31 +179,6 @@ class GameSession:
             if self.remaining_seconds == 0:
                 self.light_state = "ENDED"
                 self.log("Match timer expired — round ENDED.")
-
-    def get_late_hint(self) -> Optional[str]:
-        self.sync_timer()
-        if self.light_state not in ("GREEN", "RED"):
-            return None
-        if self.remaining_seconds > 90:
-            return None
-        if not self.finish_line:
-            return "HINT: Finish line is not calibrated yet — ask Host to set FIN on the map."
-
-        active_points = [
-            p.last_point for p in self.players.values() if p.status == "ACTIVE" and p.last_point
-        ]
-        if not active_points:
-            return f"HINT: Finish coordinates are ({self.finish_line.lat:.5f}, {self.finish_line.lon:.5f})."
-
-        avg_pt = active_points[0]
-        dist = MotionValidator.haversine_distance(avg_pt, self.finish_line)
-        _, direction = MotionValidator.bearing_and_direction(avg_pt, self.finish_line)
-        if self.remaining_seconds <= 30:
-            return (
-                f"FINAL HINT ({self.remaining_seconds}s left): Head {direction} (~{dist:.0f}m) "
-                f"to ({self.finish_line.lat:.5f}, {self.finish_line.lon:.5f})."
-            )
-        return f"HINT ({self.remaining_seconds}s left): Finish line is ~{dist:.0f}m {direction} of the arena."
 
     def add_or_reconnect_player(
         self, player_key: str, name: str, avatar: str = "kyute:player-01:#00e676"
@@ -272,7 +257,6 @@ class GameSession:
         else:
             violated, speed, reason = False, 0.0, "OK"
 
-        # Always keep latest valid coordinate so movement is visible on Host map
         prev_point = player.last_point
         player.last_point = point
         if prev_point is not None and (point.timestamp - prev_point.timestamp) > 0:
@@ -315,10 +299,10 @@ class GameSession:
         for p in self.players.values():
             p.last_point = None
             p.speed_mps = 0.0
-        self.log("All player GPS coordinates purged from volatile RAM.")
+        self.custom_hint = ""
+        self.log("All player GPS coordinates and active hints purged from volatile RAM.")
 
     def snapshot(self) -> dict:
-        hint = self.get_late_hint()
         return {
             "room_code": self.room_code,
             "light_state": self.light_state,
@@ -332,5 +316,5 @@ class GameSession:
             "logs": self.logs,
             "duration_seconds": self.duration_seconds,
             "remaining_seconds": self.remaining_seconds,
-            "hint_text": hint,
+            "hint_text": self.custom_hint,
         }

@@ -169,6 +169,14 @@ export default function PlayerClient() {
 
     socket.on('join_error', (data) => setError(data.message));
 
+    socket.on('player_hint', (payload) => {
+      const nextHint = payload?.hint || '';
+      setHintText(nextHint);
+      if (nextHint) {
+        navigator.vibrate?.([120, 60, 120]);
+      }
+    });
+
     socket.on('light_changed', (data) => {
       setLightState(data.light_state);
       navigator.vibrate?.(data.light_state === 'RED' ? [250, 80, 250] : 100);
@@ -581,9 +589,9 @@ export default function PlayerClient() {
             : 'WAITING FOR HOST SIGNAL'}
         </p>
 
-        {hintText && status === 'ACTIVE' && (
-          <div className="mx-auto mt-2.5 max-w-md rounded-xl border border-amber-300/50 bg-amber-400/15 px-3 py-2 font-['JetBrains_Mono'] text-[11px] font-bold text-amber-200">
-            {hintText}
+        {hintText && (
+          <div className="mx-auto mt-2.5 max-w-md rounded-xl border border-amber-300/60 bg-amber-400/20 px-3.5 py-2 font-['JetBrains_Mono'] text-xs font-bold text-amber-200 shadow-lg">
+            HOST HINT: {hintText}
           </div>
         )}
       </div>

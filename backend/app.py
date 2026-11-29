@@ -33,7 +33,11 @@ def serve_spa(path):
 @socketio.on("create_room")
 def handle_create_room(data=None):
     data = data or {}
-    minutes = 10 if int(data.get("duration_minutes", 5) or 5) == 10 else 5
+    try:
+        raw_min = int(data.get("duration_minutes", 5))
+    except (TypeError, ValueError):
+        raw_min = 5
+    minutes = max(3, min(10, raw_min))
     code = GameSession.generate_room_code()
     while code in sessions:
         code = GameSession.generate_room_code()
@@ -52,10 +56,23 @@ def handle_set_duration(data):
     if not session or not data:
         return
     try:
-        minutes = int(data.get("duration_minutes", 5))
+        raw_min = int(data.get("duration_minutes", 5))
     except (TypeError, ValueError):
-        minutes = 5
+        raw_min = 5
+    minutes = max(3, min(10, raw_min))
     session.set_duration(minutes)
+    socketio.emit("state_update", session.snapshot(), room=code)
+
+
+@socketio.on("send_hint")
+def handle_send_hint(data):
+    code = sid_to_room.get(request.sid)
+    session = sessions.get(code)
+    if not session or not data:
+        return
+    hint_text = str(data.get("hint", "")).strip()[:180]
+    session.set_hint(hint_text)
+    socketio.emit("player_hint", {"hint": session.custom_hint}, room=code)
     socketio.emit("state_update", session.snapshot(), room=code)
 
 
