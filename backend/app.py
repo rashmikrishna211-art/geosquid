@@ -31,16 +31,32 @@ def serve_spa(path):
 
 
 @socketio.on("create_room")
-def handle_create_room():
+def handle_create_room(data=None):
+    data = data or {}
+    minutes = 10 if int(data.get("duration_minutes", 5) or 5) == 10 else 5
     code = GameSession.generate_room_code()
     while code in sessions:
         code = GameSession.generate_room_code()
-    session = GameSession(code)
+    session = GameSession(code, duration_minutes=minutes)
     sessions[code] = session
     join_room(code)
     sid_to_room[request.sid] = code
-    session.log("Arena room initialized by Host.")
+    session.log(f"Arena room initialized by Host ({minutes}m timer).")
     emit("room_created", session.snapshot())
+
+
+@socketio.on("set_duration")
+def handle_set_duration(data):
+    code = sid_to_room.get(request.sid)
+    session = sessions.get(code)
+    if not session or not data:
+        return
+    try:
+        minutes = int(data.get("duration_minutes", 5))
+    except (TypeError, ValueError):
+        minutes = 5
+    session.set_duration(minutes)
+    socketio.emit("state_update", session.snapshot(), room=code)
 
 
 @socketio.on("rejoin_room_host")

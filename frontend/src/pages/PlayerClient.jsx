@@ -37,6 +37,13 @@ function getDistanceAndBearing(lat1, lon1, lat2, lon2) {
   return { distance, bearing, cardinal };
 }
 
+function formatClock(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 function getClientId() {
   let id = sessionStorage.getItem('geosquid_client_id');
   if (!id) {
@@ -63,6 +70,8 @@ export default function PlayerClient() {
   const [telemetry, setTelemetry] = useState({ acc: null, speed: 0, lat: null, lon: null });
   const [finishLine, setFinishLine] = useState(null);
   const [geofence, setGeofence] = useState([]);
+  const [remainingSec, setRemainingSec] = useState(300);
+  const [hintText, setHintText] = useState('');
 
   const socketRef = useRef(null);
   const watchIdRef = useRef(null);
@@ -114,11 +123,11 @@ export default function PlayerClient() {
           lat: latitude,
           lon: longitude,
         }));
-        if (typeof accuracy === 'number' && accuracy > 15) {
+        if (typeof accuracy === 'number' && accuracy > 35) {
           return;
         }
         const now = Date.now();
-        if (now - lastPingSentRef.current < 1200) {
+        if (now - lastPingSentRef.current < 1000) {
           return;
         }
         lastPingSentRef.current = now;
@@ -185,6 +194,10 @@ export default function PlayerClient() {
       setLightState(snapshot.light_state);
       setFinishLine(snapshot.finish_line || null);
       setGeofence(snapshot.geofence || []);
+      if (typeof snapshot.remaining_seconds === 'number') {
+        setRemainingSec(snapshot.remaining_seconds);
+      }
+      setHintText(snapshot.hint_text || '');
       const targetId = playerIdRef.current || clientIdRef.current;
       const me = snapshot.players.find((p) => p.player_id === targetId);
       if (me) {
@@ -492,6 +505,12 @@ export default function PlayerClient() {
       ? getDistanceAndBearing(telemetry.lat, telemetry.lon, finishLine.lat, finishLine.lon)
       : null;
 
+  const routeGuidance = navInfo
+    ? `CORRECT ROUTE: HEAD ${navInfo.cardinal} (${navInfo.distance.toFixed(1)}m) TOWARD FINISH`
+    : finishLine
+    ? 'LOCKING GPS FOR DIRECTION...'
+    : 'FOLLOW GEOFENCE & WAIT FOR HOST FINISH MARKER';
+
   const bgTheme =
     status === 'ELIMINATED'
       ? 'bg-rose-950 text-rose-100'
@@ -529,7 +548,7 @@ export default function PlayerClient() {
               #{playerInfo?.contestant_no} {playerInfo?.name}
             </div>
             <div className="font-['JetBrains_Mono'] text-[11px] opacity-75">
-              ROOM {roomCode}
+              ROOM {roomCode} · TIME {formatClock(remainingSec)}
             </div>
           </div>
         </div>
@@ -538,12 +557,12 @@ export default function PlayerClient() {
         </span>
       </div>
 
-      <div className="my-3 text-center">
+      <div className="my-2 text-center">
         <div
           style={{ borderColor: avatarColor }}
           className="mx-auto mb-2 flex h-20 w-20 items-center justify-center overflow-hidden rounded-full border-2 bg-black/35 shadow-xl"
         >
-          <span className={status === 'ACTIVE' && telemetry.speed > 0.4 ? 'runner-bob inline-flex' : 'inline-flex'}>
+          <span className={status === 'ACTIVE' && telemetry.speed > 0.25 ? 'runner-bob inline-flex' : 'inline-flex'}>
             <AvatuneSprite themeKey={themeKey} seed={avatarSeed} size={72} />
           </span>
         </div>
@@ -556,11 +575,17 @@ export default function PlayerClient() {
             : status === 'WINNER'
             ? 'FINISH LINE CROSSED'
             : lightState === 'GREEN'
-            ? 'SPRINT TOWARD THE FINISH ZONE'
+            ? routeGuidance
             : lightState === 'RED'
-            ? 'DO NOT MOVE A MUSCLE'
+            ? 'FREEZE — EVEN SMALL STEPS ON RED ELIMINATE YOU'
             : 'WAITING FOR HOST SIGNAL'}
         </p>
+
+        {hintText && status === 'ACTIVE' && (
+          <div className="mx-auto mt-2.5 max-w-md rounded-xl border border-amber-300/50 bg-amber-400/15 px-3 py-2 font-['JetBrains_Mono'] text-[11px] font-bold text-amber-200">
+            {hintText}
+          </div>
+        )}
       </div>
 
       <div className="overflow-hidden rounded-2xl border border-white/20 bg-zinc-950 shadow-xl">

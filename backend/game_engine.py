@@ -15,13 +15,13 @@ class GeoPoint:
 
 class MotionValidator:
     EARTH_RADIUS_M = 6371000.0
-    MAX_HUMAN_SPEED_MPS = 10.0
+    MAX_HUMAN_SPEED_MPS = 12.0
 
     def __init__(
         self,
-        speed_threshold_mps: float = 0.8,
-        min_distance_m: float = 1.5,
-        max_accuracy_m: float = 15.0,
+        speed_threshold_mps: float = 0.25,
+        min_distance_m: float = 0.6,
+        max_accuracy_m: float = 35.0,
     ):
         self.speed_threshold_mps = speed_threshold_mps
         self.min_distance_m = min_distance_m
@@ -40,11 +40,21 @@ class MotionValidator:
         c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
         return cls.EARTH_RADIUS_M * c
 
+    @staticmethod
+    def bearing_and_direction(p1: GeoPoint, p2: GeoPoint) -> tuple[float, str]:
+        phi1, phi2 = math.radians(p1.lat), math.radians(p2.lat)
+        d_lambda = math.radians(p2.lon - p1.lon)
+        y = math.sin(d_lambda) * math.cos(phi2)
+        x = math.cos(phi1) * math.sin(phi2) - math.sin(phi1) * math.cos(phi2) * math.cos(d_lambda)
+        bearing = (math.degrees(math.atan2(y, x)) + 360.0) % 360.0
+        dirs = ["N", "NE", "E", "SE", "S", "SW", "W", "NW"]
+        return bearing, dirs[round(bearing / 45.0) % 8]
+
     def evaluate_movement(
         self, p1: GeoPoint, p2: GeoPoint, light_state: str
     ) -> tuple[bool, float, str]:
         if p2.accuracy is not None and p2.accuracy > self.max_accuracy_m:
-            return False, 0.0, "GPS_JITTER_FILTERED"
+            return False, 0.0, "GPS_LOW_ACCURACY"
 
         dt = p2.timestamp - p1.timestamp
         if dt <= 0:
@@ -56,7 +66,7 @@ class MotionValidator:
 
         speed = dist / dt
         if speed > self.MAX_HUMAN_SPEED_MPS:
-            return False, 0.0, "GPS_JITTER_FILTERED"
+            return False, 0.0, "GPS_SPIKE_FILTERED"
 
         if light_state == "RED" and speed > self.speed_threshold_mps:
             return True, speed, "RED_LIGHT_MOVEMENT_VIOLATION"
@@ -121,7 +131,7 @@ class PlayerState:
 class GameSession:
     FINISH_RADIUS_M = 5.0
 
-    def __init__(self, room_code: str):
+    def __init__(self, room_code: str, duration_minutes: int = 5):
         self.room_code = room_code
         self.light_state = "LOBBY"
         self.finish_line: Optional[GeoPoint] = None
@@ -130,6 +140,9 @@ class GameSession:
         self.players: dict[str, PlayerState] = {}
         self.logs: list[str] = []
         self._next_number = 1
+        self.duration_seconds: int = duration_minutes * 60
+        self.remaining_seconds: int = duration_minutes * 60
+        self._match_started_at: Optional[float] = None
 
     @staticmethod
     def generate_room_code() -> str:
@@ -139,6 +152,48 @@ class GameSession:
         ts = time.strftime("%H:%M:%S")
         self.logs.insert(0, f"[{ts}] {message}")
         self.logs = self.logs[:40]
+
+    def set_duration(self, minutes: int):
+        minutes = 10 if int(minutes) == 10 else 5
+        self.duration_seconds = minutes * 60
+        self.remaining_seconds = self.duration_seconds
+        self._match_started_at = None
+        self.log(f"Match timer set to {minutes} minutes.")
+
+    def sync_timer(self):
+        if self.light_state in ("GREEN", "RED"):
+            if self._match_started_at is None:
+                self._match_started_at = time.time()
+            elapsed = time.time() - self._match_started_at
+            self.remaining_seconds = max(0, int(self.duration_seconds - elapsed))
+            if self.remaining_seconds == 0:
+                self.light_state = "ENDED"
+                self.log("Match timer expired — round ENDED.")
+
+    def get_late_hint(self) -> Optional[str]:
+        self.sync_timer()
+        if self.light_state not in ("GREEN", "RED"):
+            return None
+        if self.remaining_seconds > 90:
+            return None
+        if not self.finish_line:
+            return "HINT: Finish line is not calibrated yet — ask Host to set FIN on the map."
+
+        active_points = [
+            p.last_point for p in self.players.values() if p.status == "ACTIVE" and p.last_point
+        ]
+        if not active_points:
+            return f"HINT: Finish coordinates are ({self.finish_line.lat:.5f}, {self.finish_line.lon:.5f})."
+
+        avg_pt = active_points[0]
+        dist = MotionValidator.haversine_distance(avg_pt, self.finish_line)
+        _, direction = MotionValidator.bearing_and_direction(avg_pt, self.finish_line)
+        if self.remaining_seconds <= 30:
+            return (
+                f"FINAL HINT ({self.remaining_seconds}s left): Head {direction} (~{dist:.0f}m) "
+                f"to ({self.finish_line.lat:.5f}, {self.finish_line.lon:.5f})."
+            )
+        return f"HINT ({self.remaining_seconds}s left): Finish line is ~{dist:.0f}m {direction} of the arena."
 
     def add_or_reconnect_player(
         self, player_key: str, name: str, avatar: str = "kyute:player-01:#00e676"
@@ -187,13 +242,20 @@ class GameSession:
             self.log(f"#{player.contestant_no} {player.name} removed (RAM cleared).")
 
     def set_light_state(self, new_state: str):
+        self.sync_timer()
+        if new_state in ("GREEN", "RED") and self._match_started_at is None:
+            self._match_started_at = time.time()
         self.light_state = new_state
         if new_state == "RED":
             for p in self.players.values():
                 p.speed_mps = 0.0
+        elif new_state == "LOBBY":
+            self._match_started_at = None
+            self.remaining_seconds = self.duration_seconds
         self.log(f"Signal switched to {new_state}.")
 
     def process_gps_ping(self, player_id: str, point: GeoPoint) -> Optional[dict]:
+        self.sync_timer()
         player = self.players.get(player_id)
         if not player or player.status != "ACTIVE":
             return None
@@ -210,9 +272,15 @@ class GameSession:
         else:
             violated, speed, reason = False, 0.0, "OK"
 
-        if player.last_point is None or reason != "GPS_JITTER_FILTERED":
-            player.last_point = point
-        player.speed_mps = speed
+        # Always keep latest valid coordinate so movement is visible on Host map
+        prev_point = player.last_point
+        player.last_point = point
+        if prev_point is not None and (point.timestamp - prev_point.timestamp) > 0:
+            raw_dist = MotionValidator.haversine_distance(prev_point, point)
+            raw_speed = raw_dist / (point.timestamp - prev_point.timestamp)
+            player.speed_mps = raw_speed if raw_speed <= self.validator.MAX_HUMAN_SPEED_MPS else 0.0
+        else:
+            player.speed_mps = 0.0
 
         if self.light_state in ("GREEN", "RED"):
             if len(self.geofence.vertices) >= 3 and not self.geofence.is_inside(
@@ -250,6 +318,7 @@ class GameSession:
         self.log("All player GPS coordinates purged from volatile RAM.")
 
     def snapshot(self) -> dict:
+        hint = self.get_late_hint()
         return {
             "room_code": self.room_code,
             "light_state": self.light_state,
@@ -261,4 +330,7 @@ class GameSession:
             "geofence": self.geofence.vertices,
             "players": [p.to_dict() for p in self.players.values()],
             "logs": self.logs,
+            "duration_seconds": self.duration_seconds,
+            "remaining_seconds": self.remaining_seconds,
+            "hint_text": hint,
         }

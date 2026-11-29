@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { io } from 'socket.io-client';
 import L from 'leaflet';
 import { motion, AnimatePresence } from 'motion/react';
-import { Crosshair, Flag, Hexagon, Trash2, Copy, Check, Maximize2 } from 'lucide-react';
+import { Crosshair, Flag, Hexagon, Trash2, Copy, Check, Maximize2, Timer } from 'lucide-react';
 import { TextScramble } from '../components/motion-primitives/TextScramble';
 import { BorderTrail } from '../components/motion-primitives/BorderTrail';
 import { SlidingNumber } from '../components/motion-primitives/SlidingNumber';
@@ -14,8 +14,15 @@ import {
   renderAvatuneSvgHtml,
 } from '../utils/avatuneConfig';
 
+function formatClock(sec) {
+  const s = Math.max(0, Number(sec) || 0);
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
 function buildAvatarMarkerIcon(player) {
-  const isRunning = player.status === 'ACTIVE' && (player.speed_mps ?? 0) > 0.4;
+  const isRunning = player.status === 'ACTIVE' && (player.speed_mps ?? 0) > 0.25;
   const { color } = parsePlayerAvatar(player.avatar);
 
   const ringColor =
@@ -68,6 +75,9 @@ export default function HostDashboard() {
     geofence: [],
     players: [],
     logs: [],
+    duration_seconds: 300,
+    remaining_seconds: 300,
+    hint_text: '',
   });
   const [mapMode, setMapMode] = useState(null);
   const [draftFence, setDraftFence] = useState([]);
@@ -130,7 +140,7 @@ export default function HostDashboard() {
 
     socket.on('connect', () => {
       if (!roomCodeRef.current) {
-        socket.emit('create_room');
+        socket.emit('create_room', { duration_minutes: 5 });
       } else {
         socket.emit('rejoin_room_host', { room_code: roomCodeRef.current });
       }
@@ -143,7 +153,7 @@ export default function HostDashboard() {
 
     socket.on('room_expired', () => {
       roomCodeRef.current = null;
-      socket.emit('create_room');
+      socket.emit('create_room', { duration_minutes: 5 });
     });
 
     socket.on('state_update', (data) => setGameState(data));
@@ -153,6 +163,19 @@ export default function HostDashboard() {
       socket.disconnect();
     };
   }, []);
+
+  // Local countdown tick between server state snapshots
+  useEffect(() => {
+    if (gameState.light_state !== 'GREEN' && gameState.light_state !== 'RED') return;
+    const interval = setInterval(() => {
+      setGameState((prev) => {
+        if (prev.light_state !== 'GREEN' && prev.light_state !== 'RED') return prev;
+        const nextSec = Math.max(0, (prev.remaining_seconds ?? 0) - 1);
+        return { ...prev, remaining_seconds: nextSec };
+      });
+    }, 1000);
+    return () => clearInterval(interval);
+  }, [gameState.light_state]);
 
   useEffect(() => {
     const map = mapRef.current;
@@ -215,7 +238,7 @@ export default function HostDashboard() {
         map.setView([p.lat, p.lon], 19);
       }
 
-      const isRunning = p.status === 'ACTIVE' && (p.speed_mps ?? 0) > 0.4;
+      const isRunning = p.status === 'ACTIVE' && (p.speed_mps ?? 0) > 0.25;
       const metaKey = `${p.status}|${isRunning}|${p.avatar}`;
       const { color } = parsePlayerAvatar(p.avatar);
 
@@ -282,6 +305,10 @@ export default function HostDashboard() {
     });
   }, [gameState, mapMode]);
 
+  const selectDuration = (minutes) => {
+    socketRef.current?.emit('set_duration', { duration_minutes: minutes });
+  };
+
   const toggleGeofence = () => {
     if (mapMode !== 'FENCE') {
       setDraftFence([]);
@@ -321,6 +348,8 @@ export default function HostDashboard() {
     setTimeout(() => setCopied(false), 1500);
   };
 
+  const selectedMinutes = (gameState.duration_seconds ?? 300) >= 600 ? 10 : 5;
+  const remainingSec = gameState.remaining_seconds ?? 300;
   const aliveCount = gameState.players.filter((p) => p.status === 'ACTIVE').length;
   const outCount = gameState.players.filter((p) => p.status === 'ELIMINATED').length;
   const winCount = gameState.players.filter((p) => p.status === 'WINNER').length;
@@ -365,8 +394,17 @@ export default function HostDashboard() {
             </button>
           </div>
 
+          <div className="mt-2.5 flex items-center justify-between rounded-lg border border-zinc-800 bg-zinc-900 px-3 py-2 font-['JetBrains_Mono'] text-xs">
+            <span className="flex items-center gap-1.5 text-zinc-400">
+              <Timer className="h-3.5 w-3.5 text-amber-300" /> COUNTDOWN
+            </span>
+            <span className={remainingSec <= 90 ? 'font-bold text-amber-300' : 'font-bold text-white'}>
+              {formatClock(remainingSec)}
+            </span>
+          </div>
+
           <div
-            className={`mt-3 rounded-lg border py-2 text-center font-['JetBrains_Mono'] text-sm font-bold tracking-widest ${
+            className={`mt-2.5 rounded-lg border py-2 text-center font-['JetBrains_Mono'] text-sm font-bold tracking-widest ${
               gameState.light_state === 'GREEN'
                 ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-400'
                 : gameState.light_state === 'RED'
@@ -381,7 +419,31 @@ export default function HostDashboard() {
         </div>
 
         <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
-          <div className="mb-2 text-[11px] uppercase tracking-widest text-zinc-400">1. Spatial Calibration</div>
+          <div className="mb-2 text-[11px] uppercase tracking-widest text-zinc-400">
+            1. Spatial &amp; Round Timer
+          </div>
+          <div className="mb-2 grid grid-cols-2 gap-2">
+            <button
+              onClick={() => selectDuration(5)}
+              className={`rounded-lg border py-1.5 font-['JetBrains_Mono'] text-xs font-bold ${
+                selectedMinutes === 5
+                  ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-amber-400'
+              }`}
+            >
+              5 MIN ROUND
+            </button>
+            <button
+              onClick={() => selectDuration(10)}
+              className={`rounded-lg border py-1.5 font-['JetBrains_Mono'] text-xs font-bold ${
+                selectedMinutes === 10
+                  ? 'border-amber-400 bg-amber-500/20 text-amber-300'
+                  : 'border-zinc-700 bg-zinc-900 text-zinc-400 hover:border-amber-400'
+              }`}
+            >
+              10 MIN ROUND
+            </button>
+          </div>
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={centerOnHostGPS}
@@ -458,6 +520,12 @@ export default function HostDashboard() {
           </button>
         </div>
 
+        {gameState.hint_text && (
+          <div className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-3 font-['JetBrains_Mono'] text-[11px] text-amber-200">
+            {gameState.hint_text}
+          </div>
+        )}
+
         <div className="rounded-xl border border-zinc-800 bg-zinc-950 p-3.5">
           <div className="mb-2 flex items-center justify-between text-xs font-bold">
             <span className="text-emerald-400">
@@ -474,7 +542,7 @@ export default function HostDashboard() {
           <div className="flex max-h-44 flex-col gap-1.5 overflow-y-auto">
             <AnimatePresence initial={false}>
               {gameState.players.map((p) => {
-                const isRunning = p.status === 'ACTIVE' && (p.speed_mps ?? 0) > 0.4;
+                const isRunning = p.status === 'ACTIVE' && (p.speed_mps ?? 0) > 0.25;
                 const parsed = parsePlayerAvatar(p.avatar);
                 return (
                   <motion.div
