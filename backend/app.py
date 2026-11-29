@@ -12,12 +12,13 @@ socketio = SocketIO(
     app,
     cors_allowed_origins="*",
     async_mode="threading",
-    ping_interval=25,
+    ping_interval=20,
     ping_timeout=60,
 )
 
 sessions: dict[str, GameSession] = {}
 sid_to_room: dict[str, str] = {}
+sid_to_player: dict[str, str] = {}
 
 
 @app.route("/", defaults={"path": ""})
@@ -62,25 +63,18 @@ def handle_join_player(data):
     code = str(data.get("room_code", "")).strip().upper()
     name = str(data.get("name", "Player")).strip()[:20] or "Player"
     avatar = str(data.get("avatar", "kyute:player-01:#00e676")).strip()[:40] or "kyute:player-01:#00e676"
+    client_id = str(data.get("client_id") or request.sid).strip()[:64]
+
     session = sessions.get(code)
     if not session:
         emit("join_error", {"message": "Invalid Room Code. Verify on Host Console."})
         return
 
-    # If this same socket re-emits join_room_player, avoid duplicate entries
-    if request.sid in session.players:
-        existing = session.players[request.sid]
-        existing.name = name
-        existing.avatar = avatar
-        join_room(code)
-        sid_to_room[request.sid] = code
-        emit("joined_success", {"player": existing.to_dict(), "light_state": session.light_state})
-        socketio.emit("state_update", session.snapshot(), room=code)
-        return
-
     join_room(code)
     sid_to_room[request.sid] = code
-    player = session.add_player(request.sid, name, avatar)
+    player = session.add_or_reconnect_player(client_id, name, avatar)
+    sid_to_player[request.sid] = player.player_id
+
     emit("joined_success", {"player": player.to_dict(), "light_state": session.light_state})
     socketio.emit("state_update", session.snapshot(), room=code)
 
@@ -131,8 +125,9 @@ def handle_set_light(data):
 @socketio.on("gps_ping")
 def handle_gps_ping(data):
     code = sid_to_room.get(request.sid)
+    player_key = sid_to_player.get(request.sid)
     session = sessions.get(code)
-    if not session or not data:
+    if not session or not player_key or not data:
         return
     try:
         point = GeoPoint(
@@ -144,7 +139,7 @@ def handle_gps_ping(data):
     except (KeyError, TypeError, ValueError):
         return
 
-    alert = session.process_gps_ping(request.sid, point)
+    alert = session.process_gps_ping(player_key, point)
     if alert:
         emit("player_alert", alert, to=request.sid)
     socketio.emit("state_update", session.snapshot(), room=code)
@@ -164,9 +159,10 @@ def handle_purge_data():
 @socketio.on("disconnect")
 def handle_disconnect():
     code = sid_to_room.pop(request.sid, None)
+    player_key = sid_to_player.pop(request.sid, None)
     session = sessions.get(code)
-    if session:
-        session.remove_player(request.sid)
+    if session and player_key:
+        session.mark_disconnected(player_key)
         socketio.emit("state_update", session.snapshot(), room=code)
 
 

@@ -37,6 +37,15 @@ function getDistanceAndBearing(lat1, lon1, lat2, lon2) {
   return { distance, bearing, cardinal };
 }
 
+function getClientId() {
+  let id = sessionStorage.getItem('geosquid_client_id');
+  if (!id) {
+    id = `p-${Math.random().toString(36).slice(2, 10)}-${Date.now().toString(36)}`;
+    sessionStorage.setItem('geosquid_client_id', id);
+  }
+  return id;
+}
+
 export default function PlayerClient() {
   const [roomCode, setRoomCode] = useState('');
   const [name, setName] = useState('');
@@ -59,7 +68,10 @@ export default function PlayerClient() {
   const watchIdRef = useRef(null);
   const joinedRef = useRef(false);
   const playerIdRef = useRef(null);
+  const clientIdRef = useRef(getClientId());
+  const lastPingSentRef = useRef(0);
   const joinPayloadRef = useRef({
+    client_id: clientIdRef.current,
     room_code: '',
     name: '',
     avatar: '',
@@ -78,6 +90,7 @@ export default function PlayerClient() {
 
   joinedRef.current = joined;
   joinPayloadRef.current = {
+    client_id: clientIdRef.current,
     room_code: roomCode.trim().toUpperCase(),
     name: name.trim(),
     avatar: encodedAvatar,
@@ -101,9 +114,14 @@ export default function PlayerClient() {
           lat: latitude,
           lon: longitude,
         }));
-        if (typeof accuracy === 'number' && accuracy > 25) {
+        if (typeof accuracy === 'number' && accuracy > 15) {
           return;
         }
+        const now = Date.now();
+        if (now - lastPingSentRef.current < 1200) {
+          return;
+        }
+        lastPingSentRef.current = now;
         socket.emit('gps_ping', {
           lat: latitude,
           lon: longitude,
@@ -132,7 +150,7 @@ export default function PlayerClient() {
     });
 
     socket.on('joined_success', (data) => {
-      playerIdRef.current = data.player?.player_id || socket.id;
+      playerIdRef.current = data.player?.player_id || clientIdRef.current;
       setPlayerInfo(data.player);
       setLightState(data.light_state);
       setJoined(true);
@@ -167,7 +185,7 @@ export default function PlayerClient() {
       setLightState(snapshot.light_state);
       setFinishLine(snapshot.finish_line || null);
       setGeofence(snapshot.geofence || []);
-      const targetId = playerIdRef.current || socket.id;
+      const targetId = playerIdRef.current || clientIdRef.current;
       const me = snapshot.players.find((p) => p.player_id === targetId);
       if (me) {
         setPlayerInfo(me);
@@ -311,6 +329,7 @@ export default function PlayerClient() {
     }
     soundEngine.unlock();
     socketRef.current?.emit('join_room_player', {
+      client_id: clientIdRef.current,
       room_code: roomCode.trim().toUpperCase(),
       name: name.trim(),
       avatar: encodedAvatar,

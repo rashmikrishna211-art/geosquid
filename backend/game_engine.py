@@ -15,12 +15,13 @@ class GeoPoint:
 
 class MotionValidator:
     EARTH_RADIUS_M = 6371000.0
+    MAX_HUMAN_SPEED_MPS = 10.0  # Rejects impossible GPS teleportation spikes
 
     def __init__(
         self,
         speed_threshold_mps: float = 0.8,
         min_distance_m: float = 1.5,
-        max_accuracy_m: float = 25.0,
+        max_accuracy_m: float = 15.0,
     ):
         self.speed_threshold_mps = speed_threshold_mps
         self.min_distance_m = min_distance_m
@@ -54,6 +55,10 @@ class MotionValidator:
             return False, 0.0, "GPS_JITTER_FILTERED"
 
         speed = dist / dt
+        # Discard sudden cell-tower jumps (> 10 m/s) instead of false-eliminating
+        if speed > self.MAX_HUMAN_SPEED_MPS:
+            return False, 0.0, "GPS_JITTER_FILTERED"
+
         if light_state == "RED" and speed > self.speed_threshold_mps:
             return True, speed, "RED_LIGHT_MOVEMENT_VIOLATION"
 
@@ -95,6 +100,8 @@ class PlayerState:
     last_point: Optional[GeoPoint] = None
     speed_mps: float = 0.0
     elimination_reason: Optional[str] = None
+    ping_count: int = 0
+    connected: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -108,11 +115,13 @@ class PlayerState:
             "accuracy": self.last_point.accuracy if self.last_point else None,
             "speed_mps": round(self.speed_mps, 2),
             "elimination_reason": self.elimination_reason,
+            "connected": self.connected,
         }
 
 
 class GameSession:
     FINISH_RADIUS_M = 5.0
+    WARMUP_PINGS = 2  # Let GPS hardware settle before enforcing movement rules
 
     def __init__(self, room_code: str):
         self.room_code = room_code
@@ -133,28 +142,60 @@ class GameSession:
         self.logs.insert(0, f"[{ts}] {message}")
         self.logs = self.logs[:40]
 
-    def add_player(
-        self, player_id: str, name: str, avatar: str = "kyute:player-01:#00e676"
+    def add_or_reconnect_player(
+        self, player_key: str, name: str, avatar: str = "kyute:player-01:#00e676"
     ) -> PlayerState:
+        # Deduplicate by persistent player_key OR matching callsign
+        existing = self.players.get(player_key)
+        if not existing:
+            norm_name = name.strip().lower()
+            for p in self.players.values():
+                if p.name.strip().lower() == norm_name:
+                    existing = p
+                    break
+
+        if existing:
+            existing.name = name or existing.name
+            existing.avatar = avatar or existing.avatar
+            existing.connected = True
+            self.log(f"#{existing.contestant_no} {existing.name} reconnected.")
+            return existing
+
         contestant_no = f"{self._next_number:03d}"
         self._next_number += 1
         player = PlayerState(
-            player_id=player_id,
+            player_id=player_key,
             name=name or f"Player {contestant_no}",
             avatar=avatar or "kyute:player-01:#00e676",
             contestant_no=contestant_no,
         )
-        self.players[player_id] = player
+        self.players[player_key] = player
         self.log(f"#{contestant_no} {player.name} entered the arena.")
         return player
+
+    # Keep alias for backwards compatibility with existing unit tests
+    def add_player(
+        self, player_id: str, name: str, avatar: str = "kyute:player-01:#00e676"
+    ) -> PlayerState:
+        return self.add_or_reconnect_player(player_id, name, avatar)
+
+    def mark_disconnected(self, player_key: str):
+        player = self.players.get(player_key)
+        if player:
+            player.connected = False
+            self.log(f"#{player.contestant_no} {player.name} signal interrupted (holding slot).")
 
     def remove_player(self, player_id: str):
         player = self.players.pop(player_id, None)
         if player:
-            self.log(f"#{player.contestant_no} {player.name} disconnected (RAM cleared).")
+            self.log(f"#{player.contestant_no} {player.name} removed (RAM cleared).")
 
     def set_light_state(self, new_state: str):
         self.light_state = new_state
+        # Reset baseline point when switching to RED so prior GREEN movement doesn't carry over
+        if new_state == "RED":
+            for p in self.players.values():
+                p.speed_mps = 0.0
         self.log(f"Signal switched to {new_state}.")
 
     def process_gps_ping(self, player_id: str, point: GeoPoint) -> Optional[dict]:
@@ -162,18 +203,25 @@ class GameSession:
         if not player or player.status != "ACTIVE":
             return None
 
-        if player.last_point is not None:
+        # Ignore coarse readings (> 15m) so bad GPS locks never corrupt baseline
+        if point.accuracy is not None and point.accuracy > self.validator.max_accuracy_m:
+            return None
+
+        player.ping_count += 1
+
+        if player.last_point is not None and player.ping_count > self.WARMUP_PINGS:
             violated, speed, reason = self.validator.evaluate_movement(
                 player.last_point, point, self.light_state
             )
         else:
             violated, speed, reason = False, 0.0, "OK"
 
-        player.last_point = point
+        # Only advance anchor point if movement exceeded jitter floor or during warmup
+        if player.last_point is None or player.ping_count <= self.WARMUP_PINGS or reason != "GPS_JITTER_FILTERED":
+            player.last_point = point
         player.speed_mps = speed
 
-        # Enforce arena rules only after the Host starts the match (not in LOBBY/ENDED)
-        if self.light_state in ("GREEN", "RED"):
+        if self.light_state in ("GREEN", "RED") and player.ping_count > self.WARMUP_PINGS:
             if len(self.geofence.vertices) >= 3 and not self.geofence.is_inside(
                 point.lat, point.lon
             ):
