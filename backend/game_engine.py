@@ -15,7 +15,7 @@ class GeoPoint:
 
 class MotionValidator:
     EARTH_RADIUS_M = 6371000.0
-    MAX_HUMAN_SPEED_MPS = 10.0  # Rejects impossible GPS teleportation spikes
+    MAX_HUMAN_SPEED_MPS = 10.0
 
     def __init__(
         self,
@@ -55,7 +55,6 @@ class MotionValidator:
             return False, 0.0, "GPS_JITTER_FILTERED"
 
         speed = dist / dt
-        # Discard sudden cell-tower jumps (> 10 m/s) instead of false-eliminating
         if speed > self.MAX_HUMAN_SPEED_MPS:
             return False, 0.0, "GPS_JITTER_FILTERED"
 
@@ -121,7 +120,6 @@ class PlayerState:
 
 class GameSession:
     FINISH_RADIUS_M = 5.0
-    WARMUP_PINGS = 2  # Let GPS hardware settle before enforcing movement rules
 
     def __init__(self, room_code: str):
         self.room_code = room_code
@@ -145,7 +143,6 @@ class GameSession:
     def add_or_reconnect_player(
         self, player_key: str, name: str, avatar: str = "kyute:player-01:#00e676"
     ) -> PlayerState:
-        # Deduplicate by persistent player_key OR matching callsign
         existing = self.players.get(player_key)
         if not existing:
             norm_name = name.strip().lower()
@@ -173,7 +170,6 @@ class GameSession:
         self.log(f"#{contestant_no} {player.name} entered the arena.")
         return player
 
-    # Keep alias for backwards compatibility with existing unit tests
     def add_player(
         self, player_id: str, name: str, avatar: str = "kyute:player-01:#00e676"
     ) -> PlayerState:
@@ -192,7 +188,6 @@ class GameSession:
 
     def set_light_state(self, new_state: str):
         self.light_state = new_state
-        # Reset baseline point when switching to RED so prior GREEN movement doesn't carry over
         if new_state == "RED":
             for p in self.players.values():
                 p.speed_mps = 0.0
@@ -203,25 +198,23 @@ class GameSession:
         if not player or player.status != "ACTIVE":
             return None
 
-        # Ignore coarse readings (> 15m) so bad GPS locks never corrupt baseline
         if point.accuracy is not None and point.accuracy > self.validator.max_accuracy_m:
             return None
 
         player.ping_count += 1
 
-        if player.last_point is not None and player.ping_count > self.WARMUP_PINGS:
+        if player.last_point is not None:
             violated, speed, reason = self.validator.evaluate_movement(
                 player.last_point, point, self.light_state
             )
         else:
             violated, speed, reason = False, 0.0, "OK"
 
-        # Only advance anchor point if movement exceeded jitter floor or during warmup
-        if player.last_point is None or player.ping_count <= self.WARMUP_PINGS or reason != "GPS_JITTER_FILTERED":
+        if player.last_point is None or reason != "GPS_JITTER_FILTERED":
             player.last_point = point
         player.speed_mps = speed
 
-        if self.light_state in ("GREEN", "RED") and player.ping_count > self.WARMUP_PINGS:
+        if self.light_state in ("GREEN", "RED"):
             if len(self.geofence.vertices) >= 3 and not self.geofence.is_inside(
                 point.lat, point.lon
             ):
